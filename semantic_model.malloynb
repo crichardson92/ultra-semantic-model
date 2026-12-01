@@ -5,11 +5,11 @@
 
 **One row = one runner's result in one race.** A row has the race (event, name, city, country, date, distance in km, elevation gain in m, aid stations), the runner (age, gender, nationality), the finishing place (`rank`) and finishing time in seconds. If `rank` is empty, the runner started but did not finish (a **DNF**).
 
-As a distance runner myself, I wanted to know who finishes these races, how long it takes, and what makes a race hard.
+
 >>>markdown
 ## Before refactoring
 
-These are plain queries against the raw table. Every calculation is typed out in full, the way I would write SQL.
+
 >>>malloy
 source: raw_results is duckdb.table('data/ultra_results.parquet')
 >>>markdown
@@ -446,7 +446,5 @@ run: ultra_x -> {
 }
 >>>markdown
 New Zealand (24.0%), the U.S. (21.8%) and Australia (20.8%) have the largest share of women, which is still only about one in four or five runners. France, the second-biggest host by results, is far down at 8.7%. This explains the surprise in 4a: men's results are concentrated in long French Alpine races that take about 43 hours, which pulls the men's average time up. Women aren't necessarily faster; they run a different mix of races. Comparing groups means comparing like with like.
->>>markdown
-## What I learned
 
-Refactoring my queries into measures, dimensions and views turned 10-line queries into one-liners, and every number stayed the same. The model made it cheap to ask follow-up questions, and those follow-ups caught two traps that the raw numbers hid: the finish-rate drop was mostly a change in how DNFs were recorded, and women's faster average time comes from the mix of races they run. Writing `#"` descriptions also forced me to decide exactly what each field means, like treating age 0 as unknown.
+
