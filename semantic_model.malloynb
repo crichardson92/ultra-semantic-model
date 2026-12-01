@@ -6,8 +6,6 @@
 **One row = one runner's result in one race.** A row has the race (event, name, city, country, date, distance in km, elevation gain in m, aid stations), the runner (age, gender, nationality), the finishing place (`rank`) and finishing time in seconds. If `rank` is empty, the runner started but did not finish (a **DNF**).
 
 
->>>markdown
-## Before refactoring
 
 
 >>>malloy
