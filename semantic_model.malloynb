@@ -1,0 +1,452 @@
+>>>markdown
+# 100-Mile Ultramarathons: a semantic model
+
+**The data.** Race results from about 1,200 trail ultramarathons (mostly 100-milers) held around the world from 2012 to 2021. The results were collected from the International Trail Running Association (ITRA) and published as the [TidyTuesday ultra running dataset](https://github.com/rfordatascience/tidytuesday/tree/master/data/2021/2021-10-26). I joined its two tables (`ultra_rankings.csv` and `race.csv`) into one Parquet file, `data/ultra_results.parquet` (137,803 rows, 0.7 MB), and left out runner names.
+
+**One row = one runner's result in one race.** A row has the race (event, name, city, country, date, distance in km, elevation gain in m, aid stations), the runner (age, gender, nationality), the finishing place (`rank`) and finishing time in seconds. If `rank` is empty, the runner started but did not finish (a **DNF**).
+
+As a distance runner myself, I wanted to know who finishes these races, how long it takes, and what makes a race hard.
+>>>markdown
+## Before refactoring
+
+These are plain queries against the raw table. Every calculation is typed out in full, the way I would write SQL.
+>>>malloy
+source: raw_results is duckdb.table('data/ultra_results.parquet')
+>>>markdown
+**Before 1 · How many results, races and finishers are there each year?**
+>>>malloy
+run: raw_results -> {
+  group_by: race_year is year(race_date)
+  aggregate:
+    results is count()
+    races is count(race_year_id)
+    finishers is count() { where: `rank` is not null }
+    finish_rate is count() { where: `rank` is not null } / count()
+  order_by: race_year
+}
+>>>markdown
+**Before 2 · Do women and men finish at the same rate, and how long do they take?**
+>>>malloy
+run: raw_results -> {
+  where: gender is not null
+  group_by: gender
+  aggregate:
+    results is count()
+    finish_rate is count() { where: `rank` is not null } / count()
+    avg_hours is avg(time_in_seconds / 3600)
+    avg_age is avg(age) { where: age > 0 and age < 100 }
+}
+>>>markdown
+**Before 3 · Which countries host the most races?**
+>>>malloy
+run: raw_results -> {
+  group_by: country
+  aggregate:
+    races is count(race_year_id)
+    results is count()
+    finish_rate is count() { where: `rank` is not null } / count()
+  order_by: races desc
+  limit: 10
+}
+>>>markdown
+**Before 4 · Are longer races harder to finish?**
+>>>malloy
+run: raw_results -> {
+  group_by: distance_band is
+    pick 'Unknown' when distance = 0
+    pick '1 · Under 150 km' when distance < 150
+    pick '2 · 150–170 km (100 mi)' when distance <= 170
+    else '3 · Over 170 km'
+  aggregate:
+    races is count(race_year_id)
+    results is count()
+    finish_rate is count() { where: `rank` is not null } / count()
+    avg_hours is avg(time_in_seconds / 3600)
+  order_by: distance_band
+}
+>>>markdown
+**Before 5 · How old are the runners, and are older runners slower?**
+>>>malloy
+run: raw_results -> {
+  where: age > 0 and age < 100
+  group_by: age_group is
+    pick 'Under 30' when age < 30
+    pick '30s' when age < 40
+    pick '40s' when age < 50
+    pick '50s' when age < 60
+    else '60+'
+  aggregate:
+    results is count()
+    finish_rate is count() { where: `rank` is not null } / count()
+    avg_hours is avg(time_in_seconds / 3600)
+  order_by: age_group
+}
+>>>markdown
+### Expressions I kept repeating
+
+| Expression | Times typed | What it means | Becomes |
+|---|---|---|---|
+| `count()` | 5 | number of results (runner-race starts) | measure `result_count` |
+| `count(race_year_id)` | 3 | number of distinct races | measure `race_count` |
+| `count() { where: `rank` is not null }` | 6 | runners who finished | measure `finisher_count` |
+| `… / count()` | 5 | finish rate | measure `pct_finished` |
+| `avg(time_in_seconds / 3600)` | 3 | average finishing time in hours | measure `avg_finish_hours` |
+| `age > 0 and age < 100` | 2 | the age is real (0 means unknown) | dimension `is_age_known` |
+| `` `rank` is not null `` | 6 | the runner finished | dimension `is_finisher` |
+| the `pick` for distance | 1 (but long) | distance category | dimension `distance_band` |
+| the `pick` for age | 1 (but long) | age category | dimension `age_group` |
+| `year(race_date)` | 1 | race year | dimension `race_year` |
+
+`rank` is also a bad column name: it is a SQL function name, so it needs backticks every time.
+>>>markdown
+## Step 1: Measures
+
+I moved the repeated calculations into a source as **measures**. `finisher_count` and `avg_age` are filtered measures, and `pct_finished`, `dnf_count` and `pct_women` are built from other measures. Format tags make the results readable.
+>>>malloy
+source: ultra_m is duckdb.table('data/ultra_results.parquet') extend {
+  measure:
+    # number="#,##0"
+    result_count is count()
+    # number="#,##0"
+    race_count is count(race_year_id)
+    # number="#,##0"
+    finisher_count is count() { where: `rank` is not null }
+    # number="#,##0"
+    dnf_count is result_count - finisher_count
+    # percent
+    pct_finished is finisher_count / result_count
+    # number="0.0"
+    avg_finish_hours is avg(time_in_seconds / 3600)
+    # number="0.0"
+    avg_age is avg(age) { where: age > 0 and age < 100 }
+    # percent
+    pct_women is count() { where: gender = 'W' } / result_count
+}
+>>>markdown
+**Before 1, re-run with measures.** The query is now four short lines.
+>>>malloy
+run: ultra_m -> {
+  group_by: race_year is year(race_date)
+  aggregate: result_count, race_count, finisher_count, pct_finished
+  order_by: race_year
+}
+>>>markdown
+✅ The numbers match Before 1 exactly (for example, 2019 has 24,570 results in 203 races with 18,628 finishers, a 75.8% finish rate).
+>>>markdown
+## Step 2: Dimensions
+
+Next I added **dimensions**: row-level fields I can group and filter by.
+
+- `rename:` turns the cryptic `rank` into `finish_place` and `race_year_id` into `race_id`.
+- `primary_key: result_id` (I added a unique ID to every row).
+- Booleans: `is_finisher` (the test hiding inside `finisher_count`), `is_age_known` (the test inside `avg_age`) and `is_woman`. The two filtered measures now use them.
+- Buckets with `pick`: `distance_band`, `climb_band`, `age_group` and `gender_label`.
+- A cleaned-up text column: `entry_type` (the raw `participation` column mixes `solo` and `Solo`).
+
+I also added `#"` descriptions so anyone reading the model knows how each field is defined.
+>>>malloy
+#" One row per runner per race: results of ~1,200 trail ultramarathons (mostly 100-milers), 2012–2021, from ITRA via TidyTuesday. A blank finish_place means the runner did not finish (DNF).
+source: ultra_d is duckdb.table('data/ultra_results.parquet') extend {
+  primary_key: result_id
+  rename:
+    finish_place is `rank`
+    race_id is race_year_id
+
+  dimension:
+    #" True when the runner finished the race (has a finishing place). False = DNF.
+    is_finisher is finish_place is not null
+    #" True when the age is plausible (1–99). The raw data uses 0 for an unknown age.
+    is_age_known is age > 0 and age < 100
+    #" True for women (gender = 'W').
+    is_woman is gender = 'W'
+    #" 'Women', 'Men' or 'Unknown', from the one-letter gender code.
+    gender_label is
+      pick 'Women' when gender = 'W'
+      pick 'Men' when gender = 'M'
+      else 'Unknown'
+    #" Calendar year of the race.
+    race_year is year(race_date)
+    #" Finishing time in hours (time_in_seconds / 3600). Empty for DNFs.
+    finish_hours is time_in_seconds / 3600
+    #" Race distance in km, grouped. 100 miles = 161 km, so most races fall in the middle band. 0 km in the raw data means the distance wasn't reported.
+    distance_band is
+      pick 'Unknown' when distance = 0
+      pick '1 · Under 150 km' when distance < 150
+      pick '2 · 150–170 km (100 mi)' when distance <= 170
+      else '3 · Over 170 km'
+    #" Total climbing in meters, grouped: Flat < 2,000 m, Hilly 2,000–5,000 m, Mountain 5,000–8,000 m, Alpine 8,000 m+.
+    climb_band is
+      pick '1 · Flat (< 2 km climb)' when elevation_gain < 2000
+      pick '2 · Hilly (2–5 km)' when elevation_gain < 5000
+      pick '3 · Mountain (5–8 km)' when elevation_gain < 8000
+      else '4 · Alpine (8 km+)'
+    #" Runner's age group. Unknown ages (0) are labeled 'Unknown'.
+    age_group is
+      pick 'Unknown' when not is_age_known
+      pick '1 · Under 30' when age < 30
+      pick '2 · 30s' when age < 40
+      pick '3 · 40s' when age < 50
+      pick '4 · 50s' when age < 60
+      else '5 · 60+'
+    #" Entry type, lower-cased ('solo', 'team' or 'relay'); the raw column mixes 'solo' and 'Solo'.
+    entry_type is lower(participation)
+
+  measure:
+    #" Number of results (one per runner per race, finishers and DNFs).
+    # number="#,##0"
+    result_count is count()
+    #" Number of distinct races (a race in a given year counts once).
+    # number="#,##0"
+    race_count is count(race_id)
+    #" Runners who finished.
+    # number="#,##0"
+    finisher_count is count() { where: is_finisher }
+    #" Runners who started but did not finish.
+    # number="#,##0"
+    dnf_count is result_count - finisher_count
+    #" Finish rate = finishers / starters.
+    # percent
+    pct_finished is finisher_count / result_count
+    #" Average finishing time in hours, finishers only.
+    # number="0.0"
+    avg_finish_hours is finish_hours.avg()
+    #" Average age, only for runners with a known age.
+    # number="0.0"
+    avg_age is age.avg() { where: is_age_known }
+    #" Share of results by women.
+    # percent
+    pct_women is count() { where: is_woman } / result_count
+}
+>>>markdown
+**Before 2, re-run with dimensions and measures.**
+>>>malloy
+run: ultra_d -> {
+  where: gender_label != 'Unknown'
+  group_by: gender_label
+  aggregate: result_count, pct_finished, avg_finish_hours, avg_age
+}
+>>>markdown
+✅ Same numbers as Before 2: men have 116,716 results and women 21,057, both finish 87.1% of the time, and the averages (34.2 vs 32.6 hours, age 46.9 vs 45.7) are unchanged.
+
+**Before 4, re-run.** The long `pick` is now just `distance_band`.
+>>>malloy
+run: ultra_d -> {
+  group_by: distance_band
+  aggregate: race_count, result_count, pct_finished, avg_finish_hours
+  order_by: distance_band
+}
+>>>markdown
+✅ Identical to Before 4.
+>>>markdown
+## Step 3: Views
+
+Views are saved, reusable queries. Each one is small: one `group_by`, one or two measures, a sort and sometimes a limit. Five of the six have a chart tag.
+>>>malloy
+source: ultra_v is ultra_d extend {
+  #" Results per year.
+  # line_chart
+  view: by_year is {
+    group_by: race_year
+    aggregate: result_count
+    order_by: race_year
+  }
+
+  #" Finish rate per year.
+  # line_chart
+  view: finish_rate_trend is {
+    group_by: race_year
+    aggregate: pct_finished
+    order_by: race_year
+  }
+
+  #" Finish rate by race distance.
+  # bar_chart
+  view: by_distance is {
+    group_by: distance_band
+    aggregate: pct_finished
+    order_by: distance_band
+  }
+
+  #" Finish rate by total climb.
+  # bar_chart
+  view: by_climb is {
+    group_by: climb_band
+    aggregate: pct_finished
+    order_by: climb_band
+  }
+
+  #" Average finishing time by age group (known ages only).
+  # bar_chart
+  view: by_age_group is {
+    where: is_age_known
+    group_by: age_group
+    aggregate: avg_finish_hours
+    order_by: age_group
+  }
+
+  #" Countries that host the most races.
+  # bar_chart
+  view: top_countries is {
+    group_by: country
+    aggregate: race_count
+    order_by: race_count desc
+    limit: 10
+  }
+
+  #" Key numbers by gender (table).
+  view: by_gender is {
+    where: gender_label != 'Unknown'
+    group_by: gender_label
+    aggregate: result_count, pct_finished, avg_finish_hours, avg_age
+  }
+}
+>>>markdown
+Running each view once:
+>>>malloy
+run: ultra_v -> by_year
+>>>malloy
+run: ultra_v -> finish_rate_trend
+>>>malloy
+run: ultra_v -> by_distance
+>>>malloy
+run: ultra_v -> by_climb
+>>>malloy
+run: ultra_v -> by_age_group
+>>>malloy
+run: ultra_v -> top_countries
+>>>malloy
+run: ultra_v -> by_gender
+>>>markdown
+## Step 4: Nesting
+
+Now the views become building blocks. Each query below nests at least one charted view.
+
+### 4a · A profile: women vs. men
+>>>malloy
+run: ultra_v -> {
+  where: gender_label != 'Unknown'
+  group_by: gender_label
+  aggregate: result_count, pct_finished, avg_finish_hours, avg_age
+  nest: by_distance, by_age_group
+}
+>>>markdown
+Women and men finish at exactly the same rate (87.1%), and finishing rates fall as races get longer for both. The age charts show finishing times creeping up by 1–2 hours with each decade of age. Surprisingly, women average *faster* finishing times than men (32.6 vs 34.2 hours) in every age group from their 30s up. Question 4 below helps explain why.
+>>>markdown
+### 4b · A refined view inside a nest: finish-rate trend since 2017 by climb
+>>>malloy
+run: ultra_v -> {
+  group_by: climb_band
+  aggregate: race_count, result_count, pct_finished
+  nest: trend_since_2017 is finish_rate_trend + { where: race_year >= 2017 }
+  nest: top_3_countries is top_countries + { limit: 3 }
+  order_by: climb_band
+}
+>>>markdown
+Alpine races (8 km+ of climbing) have the lowest finish rate (84.5%), and since 2017 their finish rate fell from 76% to about 65–71%. Refining `top_countries` with `+ { limit: 3 }` shows that France hosts the most Alpine races, while the U.S. leads every other band.
+>>>markdown
+### 4c · A dashboard
+>>>malloy
+# dashboard
+run: ultra_v -> {
+  aggregate: race_count, result_count, pct_finished, avg_finish_hours, avg_age, pct_women
+  nest: by_year, finish_rate_trend, by_climb, by_age_group, top_countries
+}
+>>>markdown
+The dashboard sums up the whole model: 1,207 races, 137,803 results, an 87.1% finish rate, an average of 34.0 hours to finish, an average age of 46.7, and 15.3% women. Volume grew to a peak of 24,570 results in 2019 and then collapsed in 2020 because of COVID.
+>>>markdown
+### 4d · A view that nests views, saved in the source and run with a filter
+
+`country_profile` lives in the model, so anyone can run it for any country with one line.
+>>>malloy
+#" Ultramarathon results from ITRA (TidyTuesday 2021-10-26), one row per runner per race, 2012–2021. This is the finished model: measures, dimensions, views and a country profile.
+source: ultra is ultra_v extend {
+  #" For each host country: key numbers plus the yearly volume, distance and climb charts.
+  view: country_profile is {
+    group_by: country
+    aggregate: race_count, result_count, pct_finished, avg_finish_hours, pct_women
+    nest: by_year, by_climb
+    order_by: race_count desc
+  }
+}
+>>>malloy
+run: ultra -> country_profile + { where: country = 'United States' or country = 'France' }
+>>>markdown
+The U.S. hosts far more races (438) than France (56), but French races are much bigger (about 690 starters per race vs. 112) and much longer: the average finisher needs 43.0 hours in France vs. 27.9 in the U.S. Women are 21.8% of U.S. results but only 8.7% in France.
+>>>markdown
+## Exploring with my model
+
+Now that the model does the work, new questions take only a few lines.
+>>>markdown
+### Question 1 (contrast): Did runners really start quitting more after 2016, or did the data change?
+
+The `finish_rate_trend` view shows the finish rate falling from 100% to about 75%. A 100% finish rate in a 100-miler is not believable, so I added one measure, the share of races that report **any** DNF.
+>>>malloy
+source: ultra_x is ultra extend {
+  measure:
+    #" Races with at least one DNF in the results.
+    # number="#,##0"
+    races_with_dnfs is count(race_id) { where: not is_finisher }
+    #" Share of races that list at least one DNF.
+    # percent
+    pct_races_with_dnfs is races_with_dnfs / race_count
+}
+
+# bar_chart
+run: ultra_x -> {
+  group_by: race_year
+  aggregate: pct_races_with_dnfs, pct_finished
+  order_by: race_year
+}
+>>>markdown
+**The data changed, not just the runners.** Before 2016, almost no race in the dataset listed a single DNF, so the 100% finish rate only means that DNFs weren't recorded. From 2017 the share of races listing DNFs rose to about 45%, and the overall finish rate fell in step. This surprised me: the `finish_rate_trend` chart looks like ultras got harder, but much of the drop comes from how results were reported. Finish rates are only trustworthy from 2017 on.
+>>>markdown
+### Question 2 (contrast): Do women or men quit more often as the climbing gets harder?
+
+Because of Question 1, I only use 2017 and later, when DNFs are recorded. Women and men run the same races, so any reporting gaps affect both groups the same way. I use the `pct_finished` measure with a filter to contrast women with men in each climb band.
+>>>malloy
+# bar_chart
+run: ultra_x -> {
+  where: race_year >= 2017 and gender_label != 'Unknown'
+  group_by: climb_band
+  aggregate:
+    women_finish_rate is pct_finished { where: is_woman }
+    men_finish_rate is pct_finished { where: not is_woman }
+  order_by: climb_band
+}
+>>>markdown
+There is no consistent gender gap. Women finish slightly more often than men in Flat (84.8% vs 82.6%) and Mountain races (84.1% vs 82.9%), and slightly less often in Hilly (78.0% vs 79.4%) and Alpine races (70.4% vs 73.0%). The biggest effect is the climb itself: Alpine races lose almost 30% of their starters, for both women and men.
+>>>markdown
+### Question 3 (spotlight): Which big races are the hardest to finish?
+
+I spotlight the races with the lowest finish rate, among races with at least 200 starters since 2017.
+>>>malloy
+# bar_chart
+run: ultra_x -> {
+  where: race_year >= 2017
+  group_by: race_label is concat(event, ' ', race_year::string)
+  aggregate: pct_finished
+  having: result_count >= 200
+  order_by: pct_finished
+  limit: 8
+}
+>>>markdown
+Andorra Ultra Trail Vallnord in 2018 stands out as an outlier: only 21.6% of its starters finished, while the next-hardest race on the list kept 37.9% of its starters. Famous U.S. races like Leadville (40.7% in 2019) and Mohican (43.2%) are also on the list, and Kullamannen in Sweden appears twice. That's why Sweden's overall finish rate (72.6% in Before 3) is so low.
+>>>markdown
+### Question 4 (rescale to a share): Where do women make up the biggest share of the field?
+
+Women are only about 15% of all results. Which host countries (with at least 1,000 results) have the most women on the start line?
+>>>malloy
+# bar_chart
+run: ultra_x -> {
+  group_by: country
+  aggregate: pct_women
+  having: result_count >= 1000
+  order_by: pct_women desc
+  limit: 10
+}
+>>>markdown
+New Zealand (24.0%), the U.S. (21.8%) and Australia (20.8%) have the largest share of women, which is still only about one in four or five runners. France, the second-biggest host by results, is far down at 8.7%. This explains the surprise in 4a: men's results are concentrated in long French Alpine races that take about 43 hours, which pulls the men's average time up. Women aren't necessarily faster; they run a different mix of races. Comparing groups means comparing like with like.
+>>>markdown
+## What I learned
+
+Refactoring my queries into measures, dimensions and views turned 10-line queries into one-liners, and every number stayed the same. The model made it cheap to ask follow-up questions, and those follow-ups caught two traps that the raw numbers hid: the finish-rate drop was mostly a change in how DNFs were recorded, and women's faster average time comes from the mix of races they run. Writing `#"` descriptions also forced me to decide exactly what each field means, like treating age 0 as unknown.
